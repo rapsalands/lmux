@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""
+lmux — CLI for the lmux notification daemon
+
+Usage:
+  lmux notify "waiting for input"
+  lmux notify "waiting for input" --workspace myapp
+  lmux notify "build failed" --workspace myapp --level error
+  lmux clear                          # clear all unread badges
+  lmux clear --workspace myapp        # clear one workspace
+  lmux dismiss --workspace myapp      # remove workspace entirely
+  lmux status                         # show all workspaces as JSON
+  lmux status --watch                 # poll every second, print updates
+
+Environment:
+  LMUX_WORKSPACE   default workspace name (set this per-project in fish config)
+"""
+
+import json
+import os
+import socket
+import sys
+import time
+import argparse
+
+SOCKET_PATH = "/tmp/lmux.sock"
+STATE_PATH  = "/tmp/lmux-state.json"
+
+
+def send(payload: dict) -> dict:
+    """Send a command to lmuxd and return its response."""
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(3)
+        sock.connect(SOCKET_PATH)
+        sock.sendall(json.dumps(payload).encode() + b"\n")
+
+        data = b""
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+            if b"\n" in data:
+                break
+        sock.close()
+        return json.loads(data.split(b"\n")[0])
+    except FileNotFoundError:
+        return {"ok": False, "error": "lmuxd is not running. Start it with: lmuxd"}
+    except ConnectionRefusedError:
+        return {"ok": False, "error": "lmuxd socket exists but refused connection"}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def default_workspace() -> str:
+    """Get default workspace from env or try to detect from git."""
+    if ws := os.environ.get("LMUX_WORKSPACE"):
+        return ws
+    # Try to use the git repo name as workspace
+    try:
+        import subprocess
+        result = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True
+        )
+        if result.returncode == 0:
+            return os.path.basename(result.stdout.strip())
+    except Exception:
+        pass
+    return "default"
+
+
+def cmd_notify(args):
+    ws = args.workspace or default_workspace()
+    resp = send({
+        "cmd":       "notify",
+        "workspace": ws,
+        "message":   args.message,
+        "level":     args.level,
+    })
+    if not resp.get("ok"):
+        print(f"error: {resp.get('error')}", file=sys.stderr)
+        sys.exit(1)
+    # silent on success (hooks shouldn't produce noise)
+
+
+def cmd_clear(args):
+    resp = send({
+        "cmd":       "clear",
+        "workspace": args.workspace or "",
+    })
+    if not resp.get("ok"):
+        print(f"error: {resp.get('error')}", file=sys.stderr)
+        sys.exit(1)
+
+
+def cmd_dismiss(args):
+    ws = args.workspace or default_workspace()
+    resp = send({"cmd": "dismiss", "workspace": ws})
+    if not resp.get("ok"):
+        print(f"error: {resp.get('error')}", file=sys.stderr)
+        sys.exit(1)
+
+
+def cmd_status(args):
+    if args.watch:
+        last = None
+        while True:
+            try:
+                with open(STATE_PATH) as f:
+                    current = f.read()
+                if current != last:
+                    last = current
+                    data = json.loads(current)
+                    _print_status(data)
+                    print("---")
+            except FileNotFoundError:
+                print("lmuxd not running (no state file)", file=sys.stderr)
+            time.sleep(1)
+    else:
+        resp = send({"cmd": "status"})
+        if not resp.get("ok"):
+            print(f"error: {resp.get('error')}", file=sys.stderr)
+            sys.exit(1)
+        _print_status(resp)
+
+
+def _print_status(data: dict):
+    unread = data.get("unread_count", 0)
+    workspaces = data.get("workspaces", {})
+    if not workspaces:
+        print("no active workspaces")
+        return
+    print(f"unread: {unread}")
+    for name, info in workspaces.items():
+        badge = "●" if info.get("unread") else "○"
+        level = info.get("level", "info")
+        msg   = info.get("message", "")
+        ts    = info.get("timestamp", "")[:19].replace("T", " ")
+        print(f"  {badge} [{level:9s}] {name:20s}  {msg}  ({ts})")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="lmux",
+        description="lmux notification CLI",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # notify
+    p_notify = sub.add_parser("notify", help="send a notification")
+    p_notify.add_argument("message", help="notification text")
+    p_notify.add_argument("--workspace", "-w", help="workspace name (default: auto-detected from git)")
+    p_notify.add_argument("--level", "-l", choices=["info", "attention", "error"],
+                          default="attention", help="notification level (default: attention)")
+
+    # clear
+    p_clear = sub.add_parser("clear", help="mark notifications as read")
+    p_clear.add_argument("--workspace", "-w", help="workspace to clear (default: all)")
+
+    # dismiss
+    p_dismiss = sub.add_parser("dismiss", help="remove a workspace from state")
+    p_dismiss.add_argument("--workspace", "-w", help="workspace to remove")
+
+    # status
+    p_status = sub.add_parser("status", help="show current state")
+    p_status.add_argument("--watch", action="store_true", help="poll and print updates every second")
+
+    args = parser.parse_args()
+
+    {
+        "notify":  cmd_notify,
+        "clear":   cmd_clear,
+        "dismiss": cmd_dismiss,
+        "status":  cmd_status,
+    }[args.command](args)
+
+
+if __name__ == "__main__":
+    main()
